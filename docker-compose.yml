@@ -1,0 +1,17 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: cotejo-pg17
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres_dev_only
+      POSTGRES_DB: cotejo_dev
+    ports:
+      - "5439:5432"
+    volumes:
+      - ./packages/db/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d cotejo_dev"]
+      interval: 2s
+      timeout: 3s
+      retries: 15

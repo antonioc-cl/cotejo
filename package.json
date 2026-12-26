@@ -1,0 +1,24 @@
+{
+  "name": "cotejo-monorepo",
+  "private": true,
+  "version": "0.0.1",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.34.10",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "test:tla": "pnpm --filter @cotejo/core test:tla",
+    "test:db": "pnpm --filter @cotejo/db test:integration",
+    "test:e2e": "pnpm --filter @cotejo/server test:integration",
+    "build:web": "pnpm --filter @cotejo/web build",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down -v"
+  },
+  "devDependencies": {
+    "turbo": "^2.5.4",
+    "typescript": "^5.8.3"
+  }
+}

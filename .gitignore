@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.turbo/
+.env
+.env.*
+*.log
+.DS_Store
+
+# Internal strategy / competitive research artifacts kept local-only (never pushed to public OSS repo)
+HANDOFF.md
+docs/research/
+docs/architecture-blueprint.html

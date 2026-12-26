@@ -1,0 +1,295 @@
+import type pg from 'pg';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+import { normalizeRut } from '@cotejo/adapters';
+import {
+  findObligationByKey,
+  getObligationAuditPack,
+  listObligationsQueue,
+  type TenantScope,
+} from '@cotejo/db';
+import { signDecisionDraftToken } from './draft-token.js';
+
+export const READ_ONLY_MCP_TOOLS = [
+  'check_cession',
+  'get_exception_queue',
+  'get_audit_pack',
+  'propose_decision_draft',
+] as const;
+
+export interface CreateCotejoMcpOptions {
+  pool: pg.Pool;
+  scope: TenantScope;
+  webBaseUrl: string;
+  draftSigningSecret: string;
+  draftTtlMs?: number;
+}
+
+/**
+ * Builds a scoped, STRICTLY READ-ONLY + DRAFT-PROPOSAL Cotejo MCP Server.
+ *
+ * AX-First Hard Invariant:
+ * - Zero binding write tools exist on MCP.
+ * - Agents may inspect coverage truth, exception queues, and bitemporal audit packs,
+ *   and may propose a signed decision draft URL requiring authenticated human approval.
+ * - Every DB read executes inside `withTenantTx` under `app_runtime` (FORCE RLS).
+ */
+export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServer {
+  const {
+    pool,
+    scope,
+    webBaseUrl,
+    draftSigningSecret,
+    draftTtlMs = 15 * 60 * 1000,
+  } = options;
+
+  const server = new McpServer({
+    name: 'cotejo-mcp',
+    version: '0.0.1',
+  });
+
+  server.tool(
+    'check_cession',
+    'Check deterministic bitemporal RPETC cession coverage for a Chilean DTE by obligationId or (issuerRut, documentType, folio). Never returns false clean without fresh complete evidence.',
+    {
+      obligationId: z.string().uuid().optional(),
+      issuerRut: z.string().optional(),
+      documentType: z.enum(['dte_33', 'dte_34', 'dte_61', 'dte_56', 'dte_39', 'other']).optional(),
+      folio: z.string().optional(),
+    },
+    async (args) => {
+      let targetId = args.obligationId;
+      if (!targetId) {
+        if (!args.issuerRut || !args.folio) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  error: 'Provide either obligationId or (issuerRut + folio).',
+                }),
+              },
+            ],
+          };
+        }
+        const found = await findObligationByKey(
+          pool,
+          scope,
+          normalizeRut(args.issuerRut),
+          args.documentType ?? 'dte_33',
+          args.folio.trim(),
+        );
+        if (!found) {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  found: false,
+                  result: 'missing_evidence',
+                  reasonCode: 'OBLIGATION_NOT_INGESTED',
+                }),
+              },
+            ],
+          };
+        }
+        targetId = found.id;
+      }
+
+      const pack = await getObligationAuditPack(pool, scope, targetId);
+      if (!pack) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                found: false,
+                result: 'missing_evidence',
+                reasonCode: 'OBLIGATION_NOT_FOUND_IN_SCOPE',
+              }),
+            },
+          ],
+        };
+      }
+
+      const latestAssessment = pack.assessments[pack.assessments.length - 1] ?? null;
+      const latestDecision = pack.decisions[pack.decisions.length - 1] ?? null;
+      const latestDecisionEvent = latestDecision
+        ? latestDecision.events[latestDecision.events.length - 1] ?? null
+        : null;
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                found: true,
+                obligation: pack.obligation,
+                latestAssessment,
+                latestDecision: latestDecision
+                  ? {
+                      id: latestDecision.id,
+                      action: latestDecision.action,
+                      status: latestDecisionEvent?.status ?? 'unknown',
+                      actorId: latestDecision.actorId,
+                    }
+                  : null,
+                evidenceCount: pack.evidence.length,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    'get_exception_queue',
+    'List obligations ordered exception-first (exceptions and missing_evidence by default). Avoids paginating routine clean invoices.',
+    {
+      includeClean: z.boolean().optional().default(false),
+      limit: z.number().int().min(1).max(200).optional().default(50),
+    },
+    async (args) => {
+      const results: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'> =
+        args.includeClean
+          ? ['exception', 'missing_evidence', 'clean', 'not_applicable']
+          : ['exception', 'missing_evidence'];
+
+      const items = await listObligationsQueue(pool, scope, {
+        results,
+        limit: args.limit,
+      });
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                count: items.length,
+                exceptionFirst: !args.includeClean,
+                items,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    'get_audit_pack',
+    'Return full immutable bitemporal audit pack for an obligation, optionally reconstructed AS OF a historical ISO-8601 timestamp.',
+    {
+      obligationId: z.string().uuid(),
+      asOfIso: z.string().datetime().optional(),
+    },
+    async (args) => {
+      const pack = await getObligationAuditPack(
+        pool,
+        scope,
+        args.obligationId,
+        args.asOfIso ? new Date(args.asOfIso) : undefined,
+      );
+      if (!pack) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ error: 'NOT_FOUND' }) }],
+        };
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify(pack, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    'propose_decision_draft',
+    'Prepare a non-binding decision draft and return a signed human review URL. Does NOT mutate the ledger or authorize payments.',
+    {
+      obligationId: z.string().uuid(),
+      expectedAssessmentId: z.string().uuid(),
+      proposedAction: z.enum([
+        'approve_for_payment',
+        'hold_payment',
+        'redirect_to_cessionaire',
+        'mark_duplicate',
+        'escalate',
+      ]),
+      rationale: z.string().min(3).max(1000),
+      agentLabel: z.string().min(1).max(120).optional().default('external-mcp-agent'),
+    },
+    async (args) => {
+      const pack = await getObligationAuditPack(pool, scope, args.obligationId);
+      if (!pack) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: JSON.stringify({ error: 'OBLIGATION_NOT_FOUND' }) }],
+        };
+      }
+
+      const latest = pack.assessments[pack.assessments.length - 1];
+      if (!latest || latest.id !== args.expectedAssessmentId) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                error: 'STALE_ASSESSMENT_CAS',
+                expectedAssessmentId: args.expectedAssessmentId,
+                latestAssessmentId: latest?.id ?? null,
+              }),
+            },
+          ],
+        };
+      }
+
+      const nowMs = Date.now();
+      const token = signDecisionDraftToken(
+        {
+          tenantId: scope.tenantId,
+          legalEntityId: scope.legalEntityId,
+          obligationId: args.obligationId,
+          expectedAssessmentId: args.expectedAssessmentId,
+          proposedAction: args.proposedAction,
+          rationale: args.rationale,
+          agentLabel: args.agentLabel,
+          issuedAtEpochMs: nowMs,
+          expiresAtEpochMs: nowMs + draftTtlMs,
+        },
+        draftSigningSecret,
+      );
+
+      const base = webBaseUrl.replace(/\/$/, '');
+      const reviewUrl = `${base}/?draft=${encodeURIComponent(token)}`;
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                status: 'draft_created_human_approval_required',
+                binding: false,
+                reviewUrl,
+                expiresAt: new Date(nowMs + draftTtlMs).toISOString(),
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  return server;
+}
