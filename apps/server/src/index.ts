@@ -1,6 +1,14 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
+import { serveStatic } from '@hono/node-server/serve-static';
 import { createPool } from '@cotejo/db';
 import { createCotejoApp } from './app.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIST_DIR = path.resolve(__dirname, '../../web/dist');
+const WEB_INDEX_HTML = path.join(WEB_DIST_DIR, 'index.html');
 
 const PORT = Number(process.env.PORT ?? 4100);
 const DATABASE_URL =
@@ -28,6 +36,38 @@ const app = createCotejoApp({
   },
 });
 
+// Single-origin SPA serving when apps/web/dist has been built
+const hasWebDist = fs.existsSync(WEB_INDEX_HTML);
+if (hasWebDist) {
+  const staticHandler = serveStatic({ root: WEB_DIST_DIR });
+
+  app.get('*', async (c, next) => {
+    const reqPath = c.req.path;
+    if (
+      reqPath === '/api' ||
+      reqPath.startsWith('/api/') ||
+      reqPath === '/mcp' ||
+      reqPath.startsWith('/mcp/')
+    ) {
+      return next();
+    }
+
+    const staticResponse = await staticHandler(c, async () => {});
+    if (staticResponse) {
+      return staticResponse;
+    }
+    if (c.finalized) {
+      return c.res;
+    }
+
+    const indexHtml = await fs.promises.readFile(WEB_INDEX_HTML, 'utf8');
+    return c.html(indexHtml);
+  });
+}
+
 serve({ fetch: app.fetch, port: PORT }, (info) => {
   console.log(`Cotejo API + MCP server listening on http://127.0.0.1:${info.port}`);
+  if (hasWebDist) {
+    console.log(`Single-origin Web UI enabled (serving ${WEB_DIST_DIR})`);
+  }
 });

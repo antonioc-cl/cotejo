@@ -8,15 +8,20 @@ import {
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
 } from '@cotejo/adapters';
+import { RuleDefinitionSchema, RuleModeSchema } from '@cotejo/core';
 import {
+  createRuleVersion,
   evaluateAndPersistCession,
   findObligationByKey,
   getObligationAuditPack,
   ingestObligation,
   listObligationsQueue,
+  listRuleVersions,
   recordCessionEvidence,
   recordDecision,
+  recordShadowOutcome,
   recordSourceSnapshot,
+  transitionRuleMode,
   type TenantScope,
 } from '@cotejo/db';
 import {
@@ -70,6 +75,23 @@ const RecordDecisionBodySchema = z.object({
 
 const ExportBatchBodySchema = z.object({
   obligationIds: z.array(z.string().uuid()).min(1).max(500),
+});
+
+const CreatePolicyBodySchema = z.object({
+  ruleKey: z
+    .string()
+    .min(2)
+    .max(120)
+    .regex(/^[a-zA-Z0-9._:-]+$/),
+  definition: RuleDefinitionSchema,
+});
+
+const RecordShadowOutcomeBodySchema = z.object({
+  matched: z.boolean(),
+});
+
+const TransitionPolicyBodySchema = z.object({
+  targetMode: RuleModeSchema,
 });
 
 export function createCotejoApp(options: CreateServerOptions) {
@@ -375,6 +397,108 @@ export function createCotejoApp(options: CreateServerOptions) {
         'x-cotejo-total-clp': String(exported.totalAmountClp),
       },
     });
+  });
+
+  app.get('/api/policies', async (c) => {
+    const session = c.get('session');
+    const includeArchived = c.req.query('includeArchived') !== 'false';
+    const allPolicies = await listRuleVersions(pool, session.scope);
+    const policies = includeArchived
+      ? allPolicies
+      : allPolicies.filter((p) => p.mode !== 'archived');
+
+    return c.json({ count: policies.length, policies });
+  });
+
+  app.post('/api/policies', async (c) => {
+    const session = c.get('session');
+    const body = CreatePolicyBodySchema.safeParse(await c.req.json());
+    if (!body.success) {
+      return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+    }
+
+    try {
+      const created = await createRuleVersion(pool, session.scope, {
+        ruleKey: body.data.ruleKey,
+        definition: body.data.definition,
+        actorId: session.actorId,
+      });
+      return c.json(created, 201);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('POLICY_ALREADY_EXISTS:') || msg.includes('duplicate key')) {
+        return c.json({ error: 'POLICY_ALREADY_EXISTS', detail: msg }, 409);
+      }
+      return c.json({ error: 'POLICY_CREATE_FAILED', detail: msg }, 400);
+    }
+  });
+
+  app.post('/api/policies/:ruleKey/shadow-outcome', async (c) => {
+    const session = c.get('session');
+    const ruleKey = c.req.param('ruleKey');
+    const body = RecordShadowOutcomeBodySchema.safeParse(await c.req.json());
+    if (!body.success) {
+      return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+    }
+
+    try {
+      const updated = await recordShadowOutcome(pool, session.scope, {
+        ruleKey,
+        matched: body.data.matched,
+        actorId: session.actorId,
+      });
+      return c.json(updated, 200);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('POLICY_NOT_FOUND:')) {
+        return c.json({ error: 'POLICY_NOT_FOUND', detail: msg }, 404);
+      }
+      if (msg.startsWith('POLICY_TRANSITION_DENIED:')) {
+        return c.json(
+          {
+            error: 'POLICY_TRANSITION_DENIED',
+            reason: msg.slice('POLICY_TRANSITION_DENIED:'.length),
+            detail: msg,
+          },
+          409,
+        );
+      }
+      return c.json({ error: 'POLICY_SHADOW_OUTCOME_FAILED', detail: msg }, 400);
+    }
+  });
+
+  app.post('/api/policies/:ruleKey/transition', async (c) => {
+    const session = c.get('session');
+    const ruleKey = c.req.param('ruleKey');
+    const body = TransitionPolicyBodySchema.safeParse(await c.req.json());
+    if (!body.success) {
+      return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+    }
+
+    try {
+      const transitioned = await transitionRuleMode(pool, session.scope, {
+        ruleKey,
+        targetMode: body.data.targetMode,
+        actorId: session.actorId,
+      });
+      return c.json(transitioned, 200);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('POLICY_NOT_FOUND:')) {
+        return c.json({ error: 'POLICY_NOT_FOUND', detail: msg }, 404);
+      }
+      if (msg.startsWith('POLICY_TRANSITION_DENIED:')) {
+        return c.json(
+          {
+            error: 'POLICY_TRANSITION_DENIED',
+            reason: msg.slice('POLICY_TRANSITION_DENIED:'.length),
+            detail: msg,
+          },
+          409,
+        );
+      }
+      return c.json({ error: 'POLICY_TRANSITION_FAILED', detail: msg }, 400);
+    }
   });
 
   // Read-only + draft-proposal Streamable HTTP MCP surface

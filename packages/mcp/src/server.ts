@@ -6,6 +6,7 @@ import {
   findObligationByKey,
   getObligationAuditPack,
   listObligationsQueue,
+  listRuleVersions,
   type TenantScope,
 } from '@cotejo/db';
 import { signDecisionDraftToken } from './draft-token.js';
@@ -14,6 +15,7 @@ export const READ_ONLY_MCP_TOOLS = [
   'check_cession',
   'get_exception_queue',
   'get_audit_pack',
+  'list_policies',
   'propose_decision_draft',
 ] as const;
 
@@ -206,6 +208,37 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       }
       return {
         content: [{ type: 'text', text: JSON.stringify(pack, null, 2) }],
+      };
+    },
+  );
+
+  server.tool(
+    'list_policies',
+    'List versioned decision-to-rule policies for the current legal entity, including lifecycle mode (shadow, propose, enforce, archived) and shadow evidence counters. Strictly read-only.',
+    {
+      includeArchived: z.boolean().optional().default(false),
+    },
+    async (args) => {
+      const allPolicies = await listRuleVersions(pool, scope);
+      const policies = args.includeArchived
+        ? allPolicies
+        : allPolicies.filter((p) => p.mode !== 'archived');
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                count: policies.length,
+                includeArchived: args.includeArchived,
+                policies,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
       };
     },
   );

@@ -10,11 +10,14 @@ import {
 } from '@tanstack/react-router';
 import { z } from 'zod';
 import { ExceptionInbox } from './ExceptionInbox';
+import './styles.css';
 
 // Native TanStack Router Zod search-param validation (zero nuqs dependency)
 const InboxSearchSchema = z.object({
   filter: z.enum(['exceptions', 'all']).catch('exceptions'),
   draft: z.string().optional(),
+  audit: z.string().optional(),
+  asOf: z.string().optional(),
 });
 
 const rootRoute = createRootRoute({
@@ -33,6 +36,8 @@ const indexRoute = createRoute({
       <ExceptionInbox
         filter={search.filter}
         {...(search.draft ? { draftToken: search.draft } : {})}
+        {...(search.audit ? { initialAuditId: search.audit } : {})}
+        {...(search.asOf ? { initialAsOf: search.asOf } : {})}
         onChangeFilter={(next) =>
           void navigate({ search: (prev) => ({ ...prev, filter: next }) })
         }

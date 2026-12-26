@@ -7,26 +7,36 @@ import {
   useReactTable,
 } from '@tanstack/react-table';
 import { fetchQueue, submitHumanDecision, verifyDraft, type QueueItem } from './api';
+import { AuditDrawer } from './AuditDrawer';
+import { CoveragePill } from './CoveragePill';
+import { PaymentBatchBar } from './PaymentBatchBar';
+import { SiiIngestPanel } from './SiiIngestPanel';
 
 const columnHelper = createColumnHelper<QueueItem>();
-
-const RESULT_BADGE: Record<string, { bg: string; fg: string; label: string }> = {
-  exception: { bg: '#3f151b', fg: '#fda4af', label: 'EXCEPCIÓN' },
-  missing_evidence: { bg: '#3b2b0d', fg: '#fcd34d', label: 'SIN EVIDENCIA' },
-  clean: { bg: '#0d3324', fg: '#6ee7b7', label: 'CLEAN' },
-  not_applicable: { bg: '#1f2937', fg: '#9ca3af', label: 'N/A' },
-};
 
 export interface InboxProps {
   filter: 'exceptions' | 'all';
   draftToken?: string;
+  initialAuditId?: string;
+  initialAsOf?: string;
   onChangeFilter: (next: 'exceptions' | 'all') => void;
 }
 
-export function ExceptionInbox({ filter, draftToken, onChangeFilter }: InboxProps) {
+export function ExceptionInbox({
+  filter,
+  draftToken,
+  initialAuditId,
+  initialAsOf,
+  onChangeFilter,
+}: InboxProps) {
   const queryClient = useQueryClient();
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [rationale, setRationale] = useState('');
+  const [ingestOpen, setIngestOpen] = useState(false);
+  const [auditObligationId, setAuditObligationId] = useState<string | null>(
+    initialAuditId ?? null,
+  );
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
 
   const queueQuery = useQuery({
     queryKey: ['queue', filter],
@@ -44,72 +54,210 @@ export function ExceptionInbox({ filter, draftToken, onChangeFilter }: InboxProp
     onSuccess: () => {
       setRationale('');
       void queryClient.invalidateQueries({ queryKey: ['queue'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });
 
   const items = queueQuery.data ?? [];
+
+  useEffect(() => {
+    if (selectedIndex >= items.length && items.length > 0) {
+      setSelectedIndex(items.length - 1);
+    }
+  }, [items.length, selectedIndex]);
+
   const selectedItem = items[selectedIndex] ?? null;
 
-  // Keyboard-first triage (J / K navigation)
+  const selectedForBatch = useMemo(
+    () => items.filter((item) => selectedIds.has(item.obligationId)),
+    [items, selectedIds],
+  );
+
+  const allVisibleSelected =
+    items.length > 0 && items.every((item) => selectedIds.has(item.obligationId));
+
+  const toggleRowSelection = (obligationId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(obligationId)) {
+        next.delete(obligationId);
+      } else {
+        next.add(obligationId);
+      }
+      return next;
+    });
+  };
+
+  const toggleAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const item of items) {
+          next.delete(item.obligationId);
+        }
+      } else {
+        for (const item of items) {
+          next.add(item.obligationId);
+        }
+      }
+      return next;
+    });
+  };
+
+  // Keyboard-first triage: J/K navigation, Enter opens Audit Pack Drawer
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      if (auditObligationId) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        target instanceof HTMLButtonElement
+      ) {
         return;
       }
       if (e.key === 'j' || e.key === 'ArrowDown') {
+        e.preventDefault();
         setSelectedIndex((i) => Math.min(i + 1, Math.max(0, items.length - 1)));
       } else if (e.key === 'k' || e.key === 'ArrowUp') {
+        e.preventDefault();
         setSelectedIndex((i) => Math.max(i - 1, 0));
+      } else if (e.key === 'Enter' && selectedItem) {
+        e.preventDefault();
+        setAuditObligationId(selectedItem.obligationId);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [items.length]);
+  }, [items.length, selectedItem, auditObligationId]);
+
+  const metrics = useMemo(() => {
+    let exceptions = 0;
+    let missing = 0;
+    let clean = 0;
+    for (const item of items) {
+      const r = item.latestAssessment?.result ?? 'missing_evidence';
+      if (r === 'exception') exceptions += 1;
+      else if (r === 'clean') clean += 1;
+      else if (r === 'missing_evidence') missing += 1;
+    }
+    return { exceptions, missing, clean };
+  }, [items]);
 
   const columns = useMemo(
     () => [
-      columnHelper.accessor('issuerRut', { header: 'RUT Emisor' }),
-      columnHelper.accessor('folio', { header: 'Folio' }),
-      columnHelper.accessor('documentType', { header: 'Tipo' }),
+      columnHelper.display({
+        id: 'select',
+        header: () => (
+          <input
+            type="checkbox"
+            className="checkbox"
+            checked={allVisibleSelected}
+            onChange={toggleAllVisible}
+            aria-label="Seleccionar todas las obligaciones visibles"
+          />
+        ),
+        cell: (info) => {
+          const id = info.row.original.obligationId;
+          return (
+            <input
+              type="checkbox"
+              className="checkbox"
+              checked={selectedIds.has(id)}
+              onClick={(e) => e.stopPropagation()}
+              onChange={() => toggleRowSelection(id)}
+              aria-label={`Seleccionar folio ${info.row.original.folio}`}
+            />
+          );
+        },
+      }),
+      columnHelper.accessor('issuerRut', {
+        header: 'RUT Emisor',
+        cell: (info) => <span className="mono">{info.getValue()}</span>,
+      }),
+      columnHelper.accessor('folio', {
+        header: 'Folio',
+        cell: (info) => (
+          <div className="folio-cell">
+            <span className="mono">{info.getValue()}</span>
+            {info.row.original.hasDuplicateIngestion && (
+              <span
+                className="pill-dup"
+                title={`Ingestado ${info.row.original.ingestionCount} veces`}
+              >
+                ×{info.row.original.ingestionCount}
+              </span>
+            )}
+          </div>
+        ),
+      }),
+      columnHelper.accessor('documentType', {
+        header: 'Tipo',
+        cell: (info) => <span className="mono">{info.getValue().toUpperCase()}</span>,
+      }),
       columnHelper.accessor('amountClp', {
         header: 'Monto CLP',
-        cell: (info) => `$${info.getValue().toLocaleString('es-CL')}`,
+        cell: (info) => (
+          <span className="mono">${info.getValue().toLocaleString('es-CL')}</span>
+        ),
       }),
       columnHelper.accessor((row) => row.latestAssessment?.result ?? 'missing_evidence', {
         id: 'status',
         header: 'Cobertura / Estado',
-        cell: (info) => {
-          const val = info.getValue();
-          const badge = RESULT_BADGE[val] ?? RESULT_BADGE.missing_evidence!;
-          return (
-            <span
-              style={{
-                background: badge.bg,
-                color: badge.fg,
-                padding: '2px 8px',
-                borderRadius: 999,
-                fontSize: 12,
-                fontWeight: 600,
-              }}
-            >
-              {badge.label}
-            </span>
-          );
-        },
+        cell: (info) => (
+          <CoveragePill
+            result={info.getValue()}
+            cleanValidUntil={info.row.original.latestAssessment?.cleanValidUntil ?? null}
+          />
+        ),
       }),
       columnHelper.accessor((row) => row.latestAssessment?.reasonCode ?? 'NO_ASSESSMENT', {
         id: 'reason',
         header: 'Motivo Determinístico',
+        cell: (info) => <span className="mono">{info.getValue()}</span>,
       }),
-      columnHelper.accessor(
-        (row) =>
-          row.latestDecision
-            ? `${row.latestDecision.action} (${row.latestDecision.status})`
-            : 'Sin decisión',
-        { id: 'decision', header: 'Decisión Humana' },
-      ),
+      columnHelper.accessor('latestDecision', {
+        id: 'decision',
+        header: 'Decisión Humana',
+        cell: (info) => {
+          const dec = info.getValue();
+          if (!dec) {
+            return <span className="muted-text">Sin decisión</span>;
+          }
+          const isSuperseded = dec.status === 'superseded_by_recheck';
+          return (
+            <div className="decision-cell">
+              <span className="mono">{dec.action}</span>
+              <span
+                className={`decision-status ${
+                  dec.status === 'active' ? 'active' : isSuperseded ? 'superseded' : ''
+                }`}
+              >
+                {dec.status}
+              </span>
+            </div>
+          );
+        },
+      }),
+      columnHelper.display({
+        id: 'audit',
+        header: 'Auditoría',
+        cell: (info) => (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={(e) => {
+              e.stopPropagation();
+              setAuditObligationId(info.row.original.obligationId);
+            }}
+          >
+            Auditar
+          </button>
+        ),
+      }),
     ],
-    [],
+    [allVisibleSelected, selectedIds, items],
   );
 
   const table = useReactTable({
@@ -119,74 +267,93 @@ export function ExceptionInbox({ filter, draftToken, onChangeFilter }: InboxProp
   });
 
   return (
-    <div style={{ maxWidth: 1180, margin: '0 auto', padding: '24px 20px' }}>
-      <header
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'center',
-          marginBottom: 20,
-          borderBottom: '1px solid #1f2937',
-          paddingBottom: 14,
-        }}
-      >
-        <div>
-          <h1 style={{ margin: 0, fontSize: 22, letterSpacing: '-0.02em' }}>
-            Cotejo — Bandeja por Excepción
-          </h1>
-          <p style={{ margin: '4px 0 0', fontSize: 13, color: '#9ca3af' }}>
-            Control financiero bitemporal · Nunca un falso clean sin evidencia vigente · Atajos: J/K
+    <div className="cotejo-shell">
+      <header className="cotejo-header">
+        <div className="cotejo-brand">
+          <div className="cotejo-title-row">
+            <h1 className="cotejo-title">Cotejo — Bandeja por Excepción</h1>
+            <span className="cotejo-env-pill">Bitemporal · Fail-Closed</span>
+          </div>
+          <p className="cotejo-subtitle">
+            Control financiero continuo sobre DTE y RPETC · Nunca un falso clean sin evidencia
+            vigente
           </p>
+          <div className="kbd-hints" aria-label="Atajos de teclado">
+            <span className="kbd-hint-item">
+              <kbd>J</kbd>/<kbd>K</kbd> navegar cola
+            </span>
+            <span className="kbd-hint-item">
+              <kbd>Enter</kbd> abrir auditoría bitemporal
+            </span>
+            <span className="kbd-hint-item">
+              <kbd>Esc</kbd> cerrar panel
+            </span>
+          </div>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
+
+        <div className="header-controls">
           <button
             type="button"
-            onClick={() => onChangeFilter('exceptions')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: 6,
-              border: '1px solid #374151',
-              background: filter === 'exceptions' ? '#2563eb' : '#111827',
-              color: '#fff',
-              cursor: 'pointer',
-            }}
+            className="btn"
+            onClick={() => setIngestOpen((prev) => !prev)}
+            aria-expanded={ingestOpen}
           >
-            Solo Excepciones y Sin Evidencia
+            {ingestOpen ? 'Ocultar Ingesta SII' : 'Ingestar SII (RCV / RPETC)'}
           </button>
-          <button
-            type="button"
-            onClick={() => onChangeFilter('all')}
-            style={{
-              padding: '6px 12px',
-              borderRadius: 6,
-              border: '1px solid #374151',
-              background: filter === 'all' ? '#2563eb' : '#111827',
-              color: '#fff',
-              cursor: 'pointer',
-            }}
-          >
-            Todas ({items.length})
-          </button>
+
+          <div className="segmented" role="group" aria-label="Filtro de bandeja">
+            <button
+              type="button"
+              className={`btn btn-seg ${filter === 'exceptions' ? 'active' : ''}`}
+              onClick={() => onChangeFilter('exceptions')}
+            >
+              Solo Excepciones y Sin Evidencia
+            </button>
+            <button
+              type="button"
+              className={`btn btn-seg ${filter === 'all' ? 'active' : ''}`}
+              onClick={() => onChangeFilter('all')}
+            >
+              Todas ({items.length})
+            </button>
+          </div>
         </div>
       </header>
 
+      <section className="kpi-strip" aria-label="Resumen de cobertura">
+        <div className="kpi-card">
+          <span className="kpi-label">Excepciones</span>
+          <span className="kpi-value danger">{metrics.exceptions}</span>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">Sin Evidencia</span>
+          <span className="kpi-value warning">{metrics.missing}</span>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">Clean + TTL</span>
+          <span className="kpi-value success">{metrics.clean}</span>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">En Lote de Pago</span>
+          <span className="kpi-value">{selectedForBatch.length}</span>
+        </div>
+      </section>
+
       {draftQuery.data?.valid && (
-        <section
-          style={{
-            marginBottom: 18,
-            padding: 14,
-            borderRadius: 8,
-            border: '1px solid #f59e0b',
-            background: '#1f1910',
-          }}
-        >
-          <strong>Borrador propuesto por agente ({draftQuery.data.draft.agentLabel}) — Requiere firma humana</strong>
-          <p style={{ margin: '6px 0', fontSize: 13 }}>
-            Acción sugerida: <code>{draftQuery.data.draft.proposedAction}</code> · Motivo:{' '}
-            {draftQuery.data.draft.rationale}
+        <section className="alert alert-draft" aria-label="Borrador propuesto por agente">
+          <div className="alert-head">
+            <h3 className="alert-title">
+              Borrador propuesto por agente ({draftQuery.data.draft.agentLabel}) — Requiere firma
+              humana
+            </h3>
+          </div>
+          <p style={{ margin: '0 0 10px' }}>
+            Acción sugerida: <code className="mono">{draftQuery.data.draft.proposedAction}</code> ·
+            Motivo: {draftQuery.data.draft.rationale}
           </p>
           <button
             type="button"
+            className="btn btn-warning"
             disabled={decisionMutation.isPending}
             onClick={() =>
               decisionMutation.mutate({
@@ -196,103 +363,105 @@ export function ExceptionInbox({ filter, draftToken, onChangeFilter }: InboxProp
                 rationale: draftQuery.data!.draft.rationale,
               })
             }
-            style={{
-              padding: '6px 12px',
-              borderRadius: 6,
-              border: 'none',
-              background: '#f59e0b',
-              color: '#111827',
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
           >
             Confirmar decisión autenticada
           </button>
         </section>
       )}
 
-      {queueQuery.isLoading && <p>Cargando cola bitemporal…</p>}
+      <SiiIngestPanel open={ingestOpen} onToggle={() => setIngestOpen((prev) => !prev)} />
+
+      <PaymentBatchBar
+        selectedItems={selectedForBatch}
+        onClearSelection={() => setSelectedIds(new Set())}
+        onInspectObligation={(id) => setAuditObligationId(id)}
+      />
+
+      {queueQuery.isLoading && <p className="muted-text">Cargando cola bitemporal…</p>}
       {queueQuery.isError && (
-        <p style={{ color: '#fda4af' }}>
+        <p className="error-text" role="alert">
           Error cargando cola: {(queueQuery.error as Error).message}
         </p>
       )}
 
-      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 14 }}>
-        <thead>
-          {table.getHeaderGroups().map((hg) => (
-            <tr key={hg.id} style={{ borderBottom: '1px solid #1f2937', textAlign: 'left' }}>
-              {hg.headers.map((header) => (
-                <th key={header.id} style={{ padding: '10px 8px', color: '#9ca3af', fontWeight: 500 }}>
-                  {flexRender(header.column.columnDef.header, header.getContext())}
-                </th>
-              ))}
-            </tr>
-          ))}
-        </thead>
-        <tbody>
-          {table.getRowModel().rows.map((row, idx) => (
-            <tr
-              key={row.id}
-              onClick={() => setSelectedIndex(idx)}
-              style={{
-                borderBottom: '1px solid #111827',
-                background: idx === selectedIndex ? '#172033' : 'transparent',
-                cursor: 'pointer',
-              }}
-            >
-              {row.getVisibleCells().map((cell) => (
-                <td key={cell.id} style={{ padding: '10px 8px' }}>
-                  {flexRender(cell.column.columnDef.cell, cell.getContext())}
+      <div className="table-wrap">
+        <table className="cotejo-table">
+          <thead>
+            {table.getHeaderGroups().map((hg) => (
+              <tr key={hg.id}>
+                {hg.headers.map((header) => (
+                  <th key={header.id}>
+                    {flexRender(header.column.columnDef.header, header.getContext())}
+                  </th>
+                ))}
+              </tr>
+            ))}
+          </thead>
+          <tbody>
+            {table.getRowModel().rows.length === 0 && !queueQuery.isLoading ? (
+              <tr>
+                <td colSpan={columns.length} className="empty-state">
+                  No hay obligaciones en esta vista. Puedes ingestar un archivo RCV/RPETC o cambiar
+                  el filtro a <strong>Todas</strong>.
                 </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
+              </tr>
+            ) : (
+              table.getRowModel().rows.map((row, idx) => (
+                <tr
+                  key={row.id}
+                  className={idx === selectedIndex ? 'row-focused' : undefined}
+                  onClick={() => setSelectedIndex(idx)}
+                >
+                  {row.getVisibleCells().map((cell) => (
+                    <td key={cell.id}>
+                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                    </td>
+                  ))}
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
 
       {selectedItem && selectedItem.latestAssessment && (
-        <section
-          style={{
-            marginTop: 20,
-            padding: 16,
-            borderRadius: 8,
-            border: '1px solid #1f2937',
-            background: '#111827',
-          }}
-        >
-          <h2 style={{ margin: '0 0 8px', fontSize: 16 }}>
-            Folio {selectedItem.folio} ({selectedItem.issuerRut}) — Acción Humana con CAS
-          </h2>
-          <p style={{ margin: '0 0 12px', fontSize: 13, color: '#d1d5db' }}>
-            {selectedItem.latestAssessment.summary}
-          </p>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+        <section className="action-card" aria-label="Acción humana autenticada con CAS">
+          <div className="action-card-head">
+            <div>
+              <h2 className="action-card-title">
+                Folio <span className="mono">{selectedItem.folio}</span> (
+                <span className="mono">{selectedItem.issuerRut}</span>) — Acción Humana con CAS
+              </h2>
+              <p className="action-card-summary">{selectedItem.latestAssessment.summary}</p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setAuditObligationId(selectedItem.obligationId)}
+            >
+              Auditar historial <kbd>Enter</kbd>
+            </button>
+          </div>
+
+          <div className="action-controls">
             <input
               type="text"
+              className="input"
               value={rationale}
               onChange={(e) => setRationale(e.target.value)}
               placeholder="Justificación auditable (mín. 3 caracteres)…"
-              style={{
-                flex: 1,
-                minWidth: 260,
-                padding: '8px 10px',
-                borderRadius: 6,
-                border: '1px solid #374151',
-                background: '#0b0f17',
-                color: '#fff',
-              }}
             />
             {(
               [
-                ['approve_for_payment', 'Aprobar pago', '#059669'],
-                ['hold_payment', 'Retener pago', '#d97706'],
-                ['redirect_to_cessionaire', 'Redirigir a factoring', '#dc2626'],
+                ['approve_for_payment', 'Aprobar pago', 'btn-success'],
+                ['hold_payment', 'Retener pago', 'btn-warning'],
+                ['redirect_to_cessionaire', 'Redirigir a factoring', 'btn-danger'],
               ] as const
-            ).map(([action, label, bg]) => (
+            ).map(([action, label, variant]) => (
               <button
                 key={action}
                 type="button"
+                className={`btn ${variant}`}
                 disabled={decisionMutation.isPending || rationale.trim().length < 3}
                 onClick={() =>
                   decisionMutation.mutate({
@@ -302,26 +471,28 @@ export function ExceptionInbox({ filter, draftToken, onChangeFilter }: InboxProp
                     rationale: rationale.trim(),
                   })
                 }
-                style={{
-                  padding: '8px 12px',
-                  borderRadius: 6,
-                  border: 'none',
-                  background: bg,
-                  color: '#fff',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
               >
                 {label}
               </button>
             ))}
           </div>
+
           {decisionMutation.isError && (
-            <p style={{ color: '#fda4af', marginTop: 8, fontSize: 13 }}>
+            <p className="error-text" role="alert">
               {(decisionMutation.error as Error).message}
             </p>
           )}
         </section>
+      )}
+
+      {auditObligationId && (
+        <AuditDrawer
+          obligationId={auditObligationId}
+          {...(initialAsOf && auditObligationId === initialAuditId
+            ? { initialAsOf }
+            : {})}
+          onClose={() => setAuditObligationId(null)}
+        />
       )}
     </div>
   );

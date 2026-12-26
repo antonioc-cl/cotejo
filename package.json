@@ -8,6 +8,8 @@
     "node": ">=22.12.0"
   },
   "scripts": {
+    "verify:boundaries": "node scripts/verify-boundaries.mjs",
+    "dev:seed": "pnpm --filter @cotejo/server exec tsx ../../scripts/seed-dev.ts",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "test:tla": "pnpm --filter @cotejo/core test:tla",

@@ -206,6 +206,7 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
       'check_cession',
       'get_audit_pack',
       'get_exception_queue',
+      'list_policies',
       'propose_decision_draft',
     ]);
 
@@ -263,5 +264,193 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
     expect(verifyJson.valid).toBe(true);
     expect(verifyJson.draft.proposedAction).toBe('redirect_to_cessionaire');
     expect(verifyJson.draft.agentLabel).toBe('claude-teams');
+  });
+
+  it('enforces Policy Engine API lifecycle (409 on shadow->enforce jump, full shadow->propose->enforce, auto-demote, archive) and read-only MCP list_policies', async () => {
+    const authHeaders = {
+      authorization: 'Bearer valid-session',
+      'content-type': 'application/json',
+      origin,
+    };
+    const mcpHeaders = {
+      authorization: 'Bearer valid-session',
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    };
+
+    const ruleKey = 'e2e-redirect-factoring-dte33';
+
+    // 1. Create v1 in shadow mode
+    const createRes = await app.request('/api/policies', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        ruleKey,
+        definition: {
+          matchIssuerRut: '76.086.428-5',
+          matchDocumentType: 'dte_33',
+          maxAmountClp: 10_000_000,
+          recommendedAction: 'redirect_to_cessionaire',
+          rationaleTemplate: 'Redirect ceded DTE 33 from Logistica Austral to verified cessionaire',
+        },
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      ruleKey: string;
+      version: number;
+      mode: string;
+      shadowMatches: number;
+      shadowConflicts: number;
+    };
+    expect(created).toMatchObject({
+      ruleKey,
+      version: 1,
+      mode: 'shadow',
+      shadowMatches: 0,
+      shadowConflicts: 0,
+    });
+
+    // 2. Direct jump shadow -> enforce MUST return 409 POLICY_TRANSITION_DENIED
+    const jumpRes = await app.request(`/api/policies/${ruleKey}/transition`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ targetMode: 'enforce' }),
+    });
+    expect(jumpRes.status).toBe(409);
+    const jumpJson = (await jumpRes.json()) as { error: string; reason: string };
+    expect(jumpJson).toMatchObject({
+      error: 'POLICY_TRANSITION_DENIED',
+      reason: 'CANNOT_SKIP_PROPOSE_STAGE',
+    });
+
+    // 3. Record 1 shadow match -> promote shadow -> propose
+    const match1 = await app.request(`/api/policies/${ruleKey}/shadow-outcome`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ matched: true }),
+    });
+    expect(match1.status).toBe(200);
+    expect(((await match1.json()) as { version: number; shadowMatches: number })).toMatchObject({
+      version: 2,
+      shadowMatches: 1,
+    });
+
+    const toPropose = await app.request(`/api/policies/${ruleKey}/transition`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ targetMode: 'propose' }),
+    });
+    expect(toPropose.status).toBe(200);
+    expect(((await toPropose.json()) as { version: number; mode: string })).toMatchObject({
+      version: 3,
+      mode: 'propose',
+    });
+
+    // 4. Record 2nd shadow match -> promote propose -> enforce
+    const match2 = await app.request(`/api/policies/${ruleKey}/shadow-outcome`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ matched: true }),
+    });
+    expect(match2.status).toBe(200);
+    expect(((await match2.json()) as { version: number; shadowMatches: number })).toMatchObject({
+      version: 4,
+      shadowMatches: 2,
+    });
+
+    const toEnforce = await app.request(`/api/policies/${ruleKey}/transition`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ targetMode: 'enforce' }),
+    });
+    expect(toEnforce.status).toBe(200);
+    expect(((await toEnforce.json()) as { version: number; mode: string })).toMatchObject({
+      version: 5,
+      mode: 'enforce',
+    });
+
+    // 5. GET /api/policies reflects enforce state
+    const listRes = await app.request('/api/policies', {
+      headers: { authorization: 'Bearer valid-session' },
+    });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      count: number;
+      policies: Array<{ ruleKey: string; version: number; mode: string; shadowMatches: number }>;
+    };
+    expect(listJson.count).toBe(1);
+    expect(listJson.policies[0]).toMatchObject({
+      ruleKey,
+      version: 5,
+      mode: 'enforce',
+      shadowMatches: 2,
+    });
+
+    // 6. MCP read-only list_policies returns the enforced policy
+    const mcpPolicies = await app.request('/mcp', {
+      method: 'POST',
+      headers: mcpHeaders,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: {
+          name: 'list_policies',
+          arguments: {},
+        },
+      }),
+    });
+    expect(mcpPolicies.status).toBe(200);
+    const mcpPoliciesJson = (await mcpPolicies.json()) as {
+      result: { content: Array<{ text: string }> };
+    };
+    const parsedMcp = JSON.parse(mcpPoliciesJson.result.content[0]!.text) as {
+      count: number;
+      policies: Array<{ ruleKey: string; mode: string; version: number }>;
+    };
+    expect(parsedMcp.count).toBe(1);
+    expect(parsedMcp.policies[0]).toMatchObject({
+      ruleKey,
+      mode: 'enforce',
+      version: 5,
+    });
+
+    // 7. Shadow conflict in enforce auto-demotes to propose
+    const conflictRes = await app.request(`/api/policies/${ruleKey}/shadow-outcome`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ matched: false }),
+    });
+    expect(conflictRes.status).toBe(200);
+    expect(
+      ((await conflictRes.json()) as { version: number; mode: string; shadowConflicts: number }),
+    ).toMatchObject({
+      version: 6,
+      mode: 'propose',
+      shadowConflicts: 1,
+    });
+
+    // 8. Archive rule and confirm terminal rejection
+    const archiveRes = await app.request(`/api/policies/${ruleKey}/transition`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ targetMode: 'archived' }),
+    });
+    expect(archiveRes.status).toBe(200);
+    expect(((await archiveRes.json()) as { version: number; mode: string })).toMatchObject({
+      version: 7,
+      mode: 'archived',
+    });
+
+    const reopenRes = await app.request(`/api/policies/${ruleKey}/transition`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ targetMode: 'shadow' }),
+    });
+    expect(reopenRes.status).toBe(409);
+    expect(((await reopenRes.json()) as { reason: string }).reason).toBe(
+      'ARCHIVED_RULE_IS_TERMINAL',
+    );
   });
 });

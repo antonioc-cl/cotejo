@@ -38,6 +38,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Verify Architectural Boundaries
+        run: pnpm verify:boundaries
+
       - name: Formal Verification (tla-ts)
         run: pnpm test:tla
 

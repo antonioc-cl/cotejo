@@ -1,0 +1,343 @@
+#!/usr/bin/env node
+/**
+ * Cotejo Architectural Boundary & Test-Quality Verifier (zero external dependencies).
+ * Works identically on Node 22+ (CI) and Node 24+ (local).
+ *
+ * Enforces AGENTS.md Hard Invariants:
+ * 1. packages/core/src/** (excluding *.test.ts):
+ *    - FORBID importing: pg, @cotejo/db, hono, node:fs, node:http (and fs, http)
+ *    - FORBID non-deterministic wall-clock calls: Date.now() and new Date() with empty args
+ * 2. apps/web/src/**:
+ *    - FORBID importing: effect, nuqs, pg, @cotejo/db, @cotejo/server, @cotejo/mcp
+ * 3. packages/mcp/src/** (excluding *.test.ts):
+ *    - FORBID registering MCP tool names matching /approve|execute|mutate|pay|delete/i
+ * 4. Weak-test audit across all *.test.ts / *.test.tsx files:
+ *    - FORBID .skip( and .only(
+ *    - Flag any test file with zero expect( calls
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+const IGNORED_DIRS = new Set(['node_modules', 'dist', '.turbo', '.git', 'coverage']);
+
+/**
+ * Recursively collect files matching `predicate` under `rootDir`.
+ */
+function walkFiles(rootDir, predicate) {
+  const results = [];
+  if (!fs.existsSync(rootDir)) return results;
+
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    const entries = fs.readdirSync(current, { withFileTypes: true });
+    for (const entry of entries) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(fullPath);
+      } else if (entry.isFile() && predicate(fullPath, entry.name)) {
+        results.push(fullPath);
+      }
+    }
+  }
+  results.sort();
+  return results;
+}
+
+/**
+ * Strips // line comments and /* block comments while preserving exact line numbers
+ * and keeping string literals intact (so URLs like 'http://...' are not misread).
+ *
+ * When `maskStrings` is true, characters inside string/template literals are replaced
+ * with spaces (preserving newlines) so code pattern checks do not match text inside strings.
+ */
+function stripComments(source, { maskStrings = false } = {}) {
+  const out = [];
+  let i = 0;
+  const n = source.length;
+
+  while (i < n) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    // Line comment
+    if (ch === '/' && next === '/') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < n && source[i] !== '\n') {
+        out.push(' ');
+        i += 1;
+      }
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      out.push(' ', ' ');
+      i += 2;
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) {
+        out.push(source[i] === '\n' ? '\n' : ' ');
+        i += 1;
+      }
+      if (i < n) {
+        out.push(' ', ' ');
+        i += 2;
+      }
+      continue;
+    }
+
+    // String or template literal
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      out.push(quote);
+      i += 1;
+      while (i < n) {
+        const c = source[i];
+        if (c === '\\') {
+          out.push(maskStrings ? ' ' : c);
+          i += 1;
+          if (i < n) {
+            out.push(source[i] === '\n' ? '\n' : maskStrings ? ' ' : source[i]);
+            i += 1;
+          }
+          continue;
+        }
+        if (c === quote) {
+          out.push(quote);
+          i += 1;
+          break;
+        }
+        out.push(c === '\n' ? '\n' : maskStrings ? ' ' : c);
+        i += 1;
+      }
+      continue;
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  return out.join('');
+}
+
+function lineNumberAt(text, index) {
+  let line = 1;
+  for (let i = 0; i < index; i += 1) {
+    if (text[i] === '\n') line += 1;
+  }
+  return line;
+}
+
+/**
+ * Extracts all ESM/CJS/dynamic import specifiers with their 1-indexed line numbers.
+ */
+function extractImports(codeNoComments) {
+  const imports = [];
+  const patterns = [
+    // import/export ... from 'pkg' (only valid clause characters: identifiers, *, {}, commas, whitespace)
+    /\b(?:import|export)\s+(?:type\s+)?[\w$*{},\s\n]+?\s+from\s+(['"])([^'"\n]+)\1/g,
+    // side-effect import 'pkg'
+    /\bimport\s+(['"])([^'"\n]+)\1/g,
+    // dynamic import('pkg')
+    /\bimport\s*\(\s*(['"])([^'"\n]+)\1\s*\)/g,
+    // require('pkg')
+    /\brequire\s*\(\s*(['"])([^'"\n]+)\1\s*\)/g,
+  ];
+
+  for (const regex of patterns) {
+    regex.lastIndex = 0;
+    let match;
+    while ((match = regex.exec(codeNoComments)) !== null) {
+      imports.push({
+        specifier: match[2],
+        line: lineNumberAt(codeNoComments, match.index),
+      });
+    }
+  }
+  return imports;
+}
+
+function matchesForbiddenPackage(specifier, forbiddenList) {
+  for (const pkg of forbiddenList) {
+    if (specifier === pkg || specifier.startsWith(`${pkg}/`)) {
+      return pkg;
+    }
+  }
+  return null;
+}
+
+const violations = [];
+function report(filePath, line, rule, detail) {
+  const rel = path.relative(REPO_ROOT, filePath);
+  violations.push({ file: rel, line, rule, detail });
+}
+
+// ---------------------------------------------------------------------------
+// 1. packages/core/src/** (excluding *.test.ts)
+// ---------------------------------------------------------------------------
+const CORE_FORBIDDEN_IMPORTS = ['pg', '@cotejo/db', 'hono', 'node:fs', 'node:http', 'fs', 'http'];
+const coreFiles = walkFiles(
+  path.join(REPO_ROOT, 'packages/core/src'),
+  (_full, name) => /\.(?:ts|tsx|js|mjs)$/.test(name) && !/\.test\.(?:ts|tsx|js|mjs)$/.test(name),
+);
+
+for (const file of coreFiles) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const noComments = stripComments(raw);
+  const codeOnly = stripComments(raw, { maskStrings: true });
+
+  for (const imp of extractImports(noComments)) {
+    const hit = matchesForbiddenPackage(imp.specifier, CORE_FORBIDDEN_IMPORTS);
+    if (hit) {
+      report(
+        file,
+        imp.line,
+        'CORE_FORBIDDEN_IMPORT',
+        `packages/core cannot import '${imp.specifier}' (forbidden: ${hit})`,
+      );
+    }
+  }
+
+  for (const match of codeOnly.matchAll(/\bDate\.now\s*\(/g)) {
+    report(
+      file,
+      lineNumberAt(codeOnly, match.index),
+      'CORE_WALL_CLOCK',
+      'Date.now() is forbidden in packages/core; pass timestamps explicitly as arguments.',
+    );
+  }
+
+  for (const match of codeOnly.matchAll(/\bnew\s+Date\s*\(\s*\)/g)) {
+    report(
+      file,
+      lineNumberAt(codeOnly, match.index),
+      'CORE_WALL_CLOCK',
+      'new Date() with empty args is forbidden in packages/core; pass timestamps explicitly as arguments.',
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. apps/web/src/**
+// ---------------------------------------------------------------------------
+const WEB_FORBIDDEN_IMPORTS = [
+  'effect',
+  'nuqs',
+  'pg',
+  '@cotejo/db',
+  '@cotejo/server',
+  '@cotejo/mcp',
+];
+const webFiles = walkFiles(
+  path.join(REPO_ROOT, 'apps/web/src'),
+  (_full, name) => /\.(?:ts|tsx|js|mjs)$/.test(name),
+);
+
+for (const file of webFiles) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const noComments = stripComments(raw);
+
+  for (const imp of extractImports(noComments)) {
+    const hit = matchesForbiddenPackage(imp.specifier, WEB_FORBIDDEN_IMPORTS);
+    if (hit) {
+      report(
+        file,
+        imp.line,
+        'WEB_FORBIDDEN_IMPORT',
+        `apps/web cannot import '${imp.specifier}' (forbidden: ${hit})`,
+      );
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. packages/mcp/src/** (excluding *.test.ts)
+// ---------------------------------------------------------------------------
+const FORBIDDEN_MCP_TOOL_RE = /approve|execute|mutate|pay|delete/i;
+const mcpFiles = walkFiles(
+  path.join(REPO_ROOT, 'packages/mcp/src'),
+  (_full, name) => /\.(?:ts|tsx|js|mjs)$/.test(name) && !/\.test\.(?:ts|tsx|js|mjs)$/.test(name),
+);
+const discoveredMcpTools = [];
+
+for (const file of mcpFiles) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const noComments = stripComments(raw);
+
+  // Detect server.tool('name', ...) and server.registerTool('name', ...)
+  for (const match of noComments.matchAll(/\.(?:tool|registerTool)\s*\(\s*(['"`])([^'"`\n]+)\1/g)) {
+    const toolName = match[2];
+    discoveredMcpTools.push(toolName);
+    if (FORBIDDEN_MCP_TOOL_RE.test(toolName)) {
+      report(
+        file,
+        lineNumberAt(noComments, match.index),
+        'MCP_MUTATING_TOOL_FORBIDDEN',
+        `MCP tool '${toolName}' matches forbidden write/approval pattern ${FORBIDDEN_MCP_TOOL_RE}. MCP MUST remain read-only + draft-proposal only.`,
+      );
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Weak-test audit across all *.test.ts / *.test.tsx files
+// ---------------------------------------------------------------------------
+const testFiles = [
+  ...walkFiles(path.join(REPO_ROOT, 'packages'), (_full, name) => /\.test\.tsx?$/.test(name)),
+  ...walkFiles(path.join(REPO_ROOT, 'apps'), (_full, name) => /\.test\.tsx?$/.test(name)),
+];
+
+for (const file of testFiles) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const codeOnly = stripComments(raw, { maskStrings: true });
+
+  for (const match of codeOnly.matchAll(/\.skip\s*\(/g)) {
+    report(
+      file,
+      lineNumberAt(codeOnly, match.index),
+      'WEAK_TEST_SKIP',
+      'Skipped tests (.skip) are forbidden.',
+    );
+  }
+
+  for (const match of codeOnly.matchAll(/\.only\s*\(/g)) {
+    report(
+      file,
+      lineNumberAt(codeOnly, match.index),
+      'WEAK_TEST_ONLY',
+      'Focused tests (.only) are forbidden.',
+    );
+  }
+
+  const expectCount = (codeOnly.match(/\bexpect\s*\(/g) ?? []).length;
+  if (expectCount === 0) {
+    report(
+      file,
+      1,
+      'WEAK_TEST_NO_ASSERTIONS',
+      'Test file contains zero expect(...) assertions.',
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Report
+// ---------------------------------------------------------------------------
+if (violations.length > 0) {
+  console.error(`\n[verify:boundaries] FAILED with ${violations.length} violation(s):\n`);
+  for (const v of violations) {
+    console.error(`  - ${v.file}:${v.line} [${v.rule}] ${v.detail}`);
+  }
+  console.error('');
+  process.exit(1);
+}
+
+console.log(
+  `[verify:boundaries] OK — checked ${coreFiles.length} core file(s), ${webFiles.length} web file(s), ${mcpFiles.length} MCP file(s) (tools: ${discoveredMcpTools.join(', ') || 'none'}), and ${testFiles.length} test file(s). Zero violations.`,
+);

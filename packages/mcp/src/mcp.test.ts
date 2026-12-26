@@ -25,6 +25,7 @@ describe('@cotejo/mcp AX-First security invariants', () => {
       'check_cession',
       'get_exception_queue',
       'get_audit_pack',
+      'list_policies',
       'propose_decision_draft',
     ]);
     for (const tool of READ_ONLY_MCP_TOOLS) {
